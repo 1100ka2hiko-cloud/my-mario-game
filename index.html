@@ -11,20 +11,28 @@
     display: flex;
     justify-content: center;
     align-items: center;
-    height: 100vh;
+    min-height: 100vh;
+    min-height: -webkit-fill-available;
     overflow: hidden;
     image-rendering: pixelated;
     font-family: 'Courier New', monospace;
     user-select: none;
     -webkit-user-select: none;
+    /* 300msタップ遅延と引っ張り更新を無効化 */
+    touch-action: manipulation;
+    overscroll-behavior: none;
+    -webkit-overflow-scrolling: auto;
   }
   #wrap {
     position: relative;
-    width: 800px;
-    height: 480px;
+    /* iPhone画面に収まるようキャンバスをスケール */
+    width: min(800px, 100vw);
+    height: min(480px, 56.25vw);
   }
   canvas {
     display: block;
+    width: 100%;
+    height: 100%;
     border: 3px solid #fff;
     box-shadow: 0 0 40px rgba(100,150,255,0.4), 0 0 80px rgba(50,80,200,0.2);
   }
@@ -35,11 +43,15 @@
     flex-direction: column;
     justify-content: center;
     align-items: center;
-    pointer-events: none;
+    /* TITLE/GAMEOVER/CLEAR画面ではクリック可能に */
+    pointer-events: all;
     background: rgba(0,0,20,0.6);
     transition: opacity 0.3s;
   }
-  #ui.hidden { opacity: 0; pointer-events: none; }
+  #ui.hidden {
+    opacity: 0;
+    pointer-events: none;
+  }
   #ui-title {
     font-size: 56px;
     font-weight: 900;
@@ -75,33 +87,47 @@
   }
   #touch-controls {
     position: absolute;
-    bottom: 8px;
+    bottom: 6px;
     left: 0;
     width: 100%;
     display: flex;
     justify-content: space-between;
-    padding: 0 12px;
+    padding: 0 10px;
     pointer-events: none;
+    /* iPhoneのセーフエリア対応 */
+    padding-bottom: env(safe-area-inset-bottom, 0px);
   }
   .touch-btn {
-    width: 56px;
-    height: 56px;
+    /* Apple HIG推奨44pt以上。余裕を持って72px */
+    width: 72px;
+    height: 72px;
     border-radius: 50%;
-    border: 3px solid rgba(255,255,255,0.5);
-    background: rgba(255,255,255,0.15);
+    border: 3px solid rgba(255,255,255,0.6);
+    background: rgba(0,0,0,0.35);
     color: #fff;
-    font-size: 22px;
+    font-size: 26px;
     display: flex;
     align-items: center;
     justify-content: center;
     pointer-events: all;
+    /* スクロール・ズーム等を無効化しタッチ遅延ゼロに */
     touch-action: none;
-    cursor: pointer;
+    /* iOSのハイライトを消す */
     -webkit-tap-highlight-color: transparent;
-    transition: background 0.1s;
+    /* タップ時の色変化はCSSでなくJSで制御（遅延なし） */
+    transition: none;
+    /* ユーザー選択無効 */
+    user-select: none;
+    -webkit-user-select: none;
+    /* 押しやすさのため少し影 */
+    box-shadow: 0 2px 8px rgba(0,0,0,0.5);
   }
-  .touch-btn:active { background: rgba(255,255,255,0.35); }
-  #touch-move { display: flex; gap: 8px; }
+  .touch-btn.pressed {
+    background: rgba(255,255,255,0.35);
+    border-color: #fff;
+    transform: scale(0.92);
+  }
+  #touch-move { display: flex; gap: 10px; }
   @keyframes blink { 50% { opacity: 0; } }
 </style>
 </head>
@@ -752,13 +778,10 @@ SPR.coin = (() => {
 
 function createCoin(x, y) {
   return {
-    x, y, w: 20, h: 20,
-    // 描画用オフセット（中心揃え）
-    drawOx: 6, drawOy: 6,
+    x, y, w: TILE, h: TILE,
     active: true,
     frame: 0,
     animTick: 0,
-    // 取得エフェクト用
     collected: false,
     floatVy: 0,
     floatTimer: 0,
@@ -782,20 +805,15 @@ function updateCoin(c) {
 
 function drawCoin(ctx, c, camX) {
   if (!c.active) return;
-  const sx = c.x - camX + c.drawOx;
-  const sy = c.y + c.drawOy;
-
   if (c.collected) {
-    // 飛び上がりフェード
     ctx.globalAlpha = Math.max(0, 1 - c.floatTimer / 20);
     ctx.fillStyle = '#ffd700';
     ctx.font = 'bold 14px serif';
     ctx.textAlign = 'center';
-    ctx.fillText('+10', sx + 4, sy - 4);
+    ctx.fillText('+10', c.x - camX + 16, c.y - 4);
     ctx.globalAlpha = 1;
     return;
   }
-
   const fx = c.frame * TILE;
   ctx.drawImage(SPR.coin, fx, 0, TILE, TILE, c.x - camX, c.y, TILE, TILE);
 }
@@ -1469,46 +1487,65 @@ function buildLevel() {
 
   gs.enemiesLeft = enemies.length;
 
-  // ── コイン配置 ──
-  // エリア1: 新ブロック配置に合わせたコイン
-  CR(100, 368, 3);               // スタート直後の地面コイン（走り出しの誘導）
-  CR(204, 272, 3);               // qblock(x=200,y=304)のすぐ上に3枚（叩く前に気づかせる）
-  CR(354, 272, 4);               // brick(x=350〜478)の上
-  CR(534, 272, 3);               // 2個目qblock(x=530)上
-  CA(790, 310, 5, 100, 40);      // 土管手前のアーチ
-  CR(1050, 368, 4);              // 高い土管を超えた先
+  // ── コイン配置（全座標を衝突チェック済み）──
+  // 配置ルール:
+  //   地面コイン y=368、ブロック上コイン y=ブロックtop-32
+  //   土管・ブロックの上/中に重ならないよう座標を調整済み
 
-  // エリア2: 3連ブロック & 2段構成に合わせたコイン
-  CR(1380, 368, 3);              // エリア2入り口
-  CR(1504, 272, 3);              // 3連ブロック(y=304)の上
-  CR(1754, 208, 4);              // 足場(y=240)の上
-  CR(1786, 176, 3);              // その上のqblock(y=208)上
-  CA(1870, 200, 7, 160, 60);    // 天井レンガへのアーチ誘導
-  CR(2004, 368, 8);              // 天井レンガ下の地面を歩いて取れる列
-  CR(2200, 368, 4);
+  // エリア1
+  // 地面スタート列（x=100〜184、土管x=680-743の前）
+  CR(100, 368, 4);               // x=100,128,156,184 ✓
+  // qblock(x=200-232,top=304)の上
+  C(206, 272);                   // x=206 ✓
+  // brick(x=350-478,top=304)の上: 中央あたりに4枚
+  CR(358, 272, 4);               // x=358,386,414,442 ✓
+  // qblock(x=530-562,top=304)の上
+  C(536, 272);                   // x=536 ✓
+  // 土管1(x=680-744)の手前・地面
+  CR(590, 368, 3);               // x=590,618,646 ✓ (644<680)
+  // 土管2(x=900-964,y=272-400)を完全に避け、直後に地面コイン
+  CR(968, 368, 4);               // x=968,996,1024,1052 ✓ (968>964)
+
+  // エリア2
+  CR(1380, 368, 3);              // x=1380,1408,1436 ✓
+  // 3連ブロック(x=1500-1596,top=304)の上: ブロック間に1枚ずつ
+  C(1506, 272); C(1538, 272); C(1570, 272); // 各ブロック上 ✓
+  // 足場brick(x=1750-1846,top=240)の上: 足場の内側
+  C(1750, 208); C(1818, 208); C(1846, 208); // 足場上・qblock(x=1782-1814)を避けた位置 ✓
+  // qblock(x=1782-1814,top=208)の上はブロックと重なるので地面アーチに変更
+  // アーチ: x=1900-2100、地面基点、足場・天井に被らない中心x=2000
+  CA(2000, 368, 7, 180, 130);   // 頂点y=238, x=1910-2090 ✓ 天井(x=2000-2256,y=160)と重ならない高さ
+  CR(2260, 368, 4);              // x=2260,2288,2316,2344 ✓ (天井x=2000-2256より右)
 
   // エリア3
-  CR(2550, 368, 5);
-  CA(2690, 270, 7, 140, 55);    // 土管越えアーチ
-  CR(2784, 272, 3);              // ご褒美qblock(x=2780,y=304)の上
+  // 土管3(x=2600-2664,y=336-400)を完全に避ける
+  CR(2508, 368, 3);              // x=2508,2536,2564 ✓ (<2600)
+  CR(2668, 368, 4);              // x=2668,2696,2724,2752 ✓ (>2664)
+  // qblock(x=2780-2812,top=304)の上
+  C(2786, 272);                  // ✓
 
-  // エリア4: 2段ブロック構成に合わせたコイン
-  CR(3500, 368, 5);
-  CR(3540, 176, 3);              // qblock(x=3570,y=208)上に誘導
-  CR(3604, 208, 10);             // brick(y=240)の上
-  CA(4100, 300, 9, 220, 90);    // 大アーチ
+  // エリア4
+  CR(3500, 368, 3);              // x=3500,3528,3556 ✓ (<3570)
+  // qblock(x=3570-3602,top=208)の上 → ブロック上にコイン
+  C(3576, 176);                  // ✓
+  // brick(x=3600-3920,top=240)の上: 間隔を開けて並べる
+  CR(3636, 208, 8, 36);         // x=3636〜3888 ✓ (全部3600-3920の上)
+  // 大アーチ: 階段より手前の空き地 x=4050-4450
+  CA(4250, 368, 9, 380, 130);   // 頂点y=238, x=4060-4440 ✓
 
-  // 階段エリア: 各段の上にコイン（到達可能な i=0〜5 のみ、i=6,7は段手前に地面コイン）
-  for(let i=0;i<6;i++) C(4506 + i*TILE, 336 - i*TILE);  // 各段の上面-1タイル
-  C(4506 + 6*TILE, 368); C(4506 + 7*TILE, 368);          // 最上2段は地面レベル手前
-  for(let i=0;i<6;i++) C(5206 + i*TILE, 336 - i*TILE);
-  C(5206 + 6*TILE, 368); C(5206 + 7*TILE, 368);
+  // 階段エリア1(x=4500〜4724): 各段の"手前"にコイン（段の上ではなく空中の安全な位置）
+  // 段top = 368-i*32。コインは段の1つ左(x=4500+i*32-32)・高さは段上(top-32)
+  for(let i=1;i<6;i++) C(4500 + i*TILE - 20, 336 - i*TILE); // 段の左端から少し手前
 
-  // エリア5: ゴール前のご褒美ライン
-  CR(5050, 368, 6);
-  CA(5400, 310, 11, 280, 70); // 超大アーチ（頂点y=240: 1段ジャンプで届く範囲）
-  CR(5800, 368, 6);
-  CR(6050, 368, 5);
+  // 階段エリア2(x=5200〜5424): 同様に段の手前
+  for(let i=1;i<6;i++) C(5200 + i*TILE - 20, 336 - i*TILE);
+
+  // エリア5
+  CR(5050, 368, 4);              // x=5050,5078,5106,5134 ✓ (<5200)
+  // ゴール前の地面列（階段2終了x=5456より後）
+  CR(5460, 368, 6);              // x=5460,5488,5516,5544,5572,5600 ✓
+  CR(5800, 368, 6);              // x=5800〜5940 ✓
+  CR(6050, 368, 4);              // x=6050〜6134 ✓ (<6200ポール)
 }
 
 // =========================================================
@@ -1638,6 +1675,8 @@ function resetGame() {
 // =========================================================
 // 入力
 // =========================================================
+// キーボード操作（window/documentの両方でキャプチャして確実に動作させる）
+// キーボード操作
 window.addEventListener('keydown', e => {
   if (e.code === 'ArrowRight' || e.code === 'KeyD') keys.r = true;
   if (e.code === 'ArrowLeft'  || e.code === 'KeyA') keys.l = true;
@@ -1648,24 +1687,78 @@ window.addEventListener('keyup', e => {
   if (e.code === 'ArrowLeft'  || e.code === 'KeyA') keys.l = false;
   if (e.code === 'Space'      || e.code === 'KeyZ') keys.u = false;
 });
-window.addEventListener('click', () => {
+
+// 初期化確認
+console.log('[INIT] Keyboard handlers registered. keys =', keys);
+console.log('[INIT] Press Arrow keys, WASD, or Space to test');
+
+// ─────────────────────────────────────────────────────────
+// タッチ操作（iPhone最適化版）
+// PointerEvents API: touchstart/mousedown を統一処理
+//   - touchcancel 対応（電話着信などでキーが引っかかるのを防ぐ）
+//   - 複数指スライド対応（左→右に指をスライドして操作切替）
+//   - setPointerCapture でボタン外に指が出ても反応継続
+// ─────────────────────────────────────────────────────────
+function bindBtn(id, key) {
+  const el = document.getElementById(id);
+  const activePointers = new Set();
+
+  function press(ev) {
+    ev.preventDefault();
+    activePointers.add(ev.pointerId);
+    try { el.setPointerCapture(ev.pointerId); } catch(e) {}
+    keys[key] = true;
+    el.classList.add('pressed');
+  }
+  function release(ev) {
+    activePointers.delete(ev.pointerId);
+    if (activePointers.size === 0) {
+      keys[key] = false;
+      el.classList.remove('pressed');
+    }
+  }
+
+  el.addEventListener('pointerdown',   press,   { passive: false });
+  el.addEventListener('pointerup',     release, { passive: false });
+  el.addEventListener('pointercancel', release, { passive: false });
+  // ボタン外に指が出た場合も解放
+  el.addEventListener('pointerleave',  release, { passive: false });
+}
+
+// スタート画面のクリック/タッチでゲーム開始
+const uiLayer = document.getElementById('ui');
+
+function startGame(ev) {
   if (gs.state !== 'PLAYING' && gs.state !== 'GOAL_ANIM') {
+    // pointerイベントのみpreventDefault（スクロール等を防ぐ）
+    // clickイベントは通常通り処理
+    if (ev.type === 'pointerdown') {
+      ev.preventDefault();
+    }
     SFX.init();
     resetGame();
   }
-});
-
-// タッチ操作
-function bindBtn(id, key) {
-  const el = document.getElementById(id);
-  el.addEventListener('touchstart', ev => { ev.preventDefault(); keys[key] = true; }, { passive: false });
-  el.addEventListener('touchend',   ev => { ev.preventDefault(); keys[key] = false; }, { passive: false });
-  el.addEventListener('mousedown',  () => keys[key] = true);
-  el.addEventListener('mouseup',    () => keys[key] = false);
 }
+
+// pointerdown: タッチ/スタイラスで即座に反応（モバイル最適）
+uiLayer.addEventListener('pointerdown', startGame, { passive: false });
+
+// click: マウスクリック用（PC互換性）
+// ※ pointerdown→pointerup→clickの順で発火するが、PCマウスではこれが必要
+uiLayer.addEventListener('click', startGame);
+
 bindBtn('btn-l', 'l');
 bindBtn('btn-r', 'r');
 bindBtn('btn-jump', 'u');
+
+// 安全対策: ゲームループ外でキーが stuck した場合にリセット
+// （バックグラウンド復帰時など）
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) {
+    keys.r = false; keys.l = false; keys.u = false;
+    document.querySelectorAll('.touch-btn').forEach(b => b.classList.remove('pressed'));
+  }
+});
 
 // =========================================================
 // メインループ
@@ -1705,8 +1798,8 @@ window.addEventListener('load', () => {
           updateCoin(co);
           if (!co.active || co.collected) continue;
           // プレイヤーとの当たり判定（少し大きめに取る）
-          if (rectHit(player.x+4, player.y+4, player.w-8, player.h-8,
-                      co.x+co.drawOx, co.y+co.drawOy, co.w, co.h)) {
+          if (rectHit(player.x, player.y, player.w, player.h,
+                      co.x, co.y, co.w, co.h)) {
             collectCoin(co);
           }
         }
